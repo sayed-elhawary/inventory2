@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import api from '../api/axios';
-import { Store, Wallet, Receipt, ClipboardList, RefreshCw } from 'lucide-react';
+import { Store, Wallet, Receipt, ClipboardList, RefreshCw, Undo2 } from 'lucide-react';
 import { formatMoney } from '../utils/date';
 import toast from 'react-hot-toast';
 
@@ -48,7 +48,6 @@ const POS = () => {
     );
   }
 
-  // No open session → open drawer form
   if (!session) {
     return (
       <div className="max-w-md mx-auto px-4 py-16">
@@ -81,8 +80,9 @@ const POS = () => {
     );
   }
 
-  // Open session → show current drawer cash
   const currentCash = session.currentCash ?? ((session.openingCash || 0) + (session.totalCashSales || 0));
+  const totalRefunds = session.totalRefunds || 0;
+  const totalReturnsValue = session.totalReturnsValue || 0;
 
   return (
     <div className="max-w-2xl mx-auto px-4 py-8">
@@ -107,10 +107,13 @@ const POS = () => {
         </p>
         <p className="text-xs text-slate-400 mt-2">
           افتتاح {formatMoney(session.openingCash || 0)} + مبيعات نقدية {formatMoney(session.totalCashSales || 0)}
+          {totalRefunds > 0 && (
+            <> (بعد خصم مرتجعات نقدية {formatMoney(totalRefunds)})</>
+          )}
         </p>
       </div>
 
-      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 mb-6">
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-6">
         <div className="card p-4 text-center">
           <p className="text-xs text-slate-500 dark:text-slate-400">نقدية الافتتاح</p>
           <p className="text-lg font-semibold mt-1">{formatMoney(session.openingCash)}</p>
@@ -119,8 +122,17 @@ const POS = () => {
           <p className="text-xs text-slate-500 dark:text-slate-400">مبيعات نقدية</p>
           <p className="text-lg font-semibold mt-1 text-emerald-600 dark:text-emerald-400">{formatMoney(session.totalCashSales || 0)}</p>
         </div>
-        <div className="card p-4 text-center col-span-2 sm:col-span-1">
-          <p className="text-xs text-slate-500 dark:text-slate-400">عدد الفواتير</p>
+        <div className="card p-4 text-center">
+          <p className="text-xs text-slate-500 dark:text-slate-400 flex items-center justify-center gap-1">
+            <Undo2 className="w-3 h-3" /> مرتجعات (نقدية)
+          </p>
+          <p className="text-lg font-semibold mt-1 text-rose-600 dark:text-rose-400">{formatMoney(totalRefunds)}</p>
+          {totalReturnsValue > 0 && (
+            <p className="text-[10px] text-slate-400 mt-0.5">قيمة المرتجع {formatMoney(totalReturnsValue)}</p>
+          )}
+        </div>
+        <div className="card p-4 text-center">
+          <p className="text-xs text-slate-500 dark:text-slate-400">عدد الحركات</p>
           <p className="text-lg font-semibold mt-1">{session.salesCount || 0}</p>
         </div>
       </div>
@@ -135,16 +147,22 @@ const POS = () => {
         <Link to="/invoices/sale/new" className="btn-primary flex items-center justify-center gap-2 py-3">
           <Receipt className="w-4 h-4" /> فاتورة بيع
         </Link>
+        <Link to="/invoices/sale-return" className="btn-secondary flex items-center justify-center gap-2 py-3">
+          <Undo2 className="w-4 h-4" /> مرتجع بيع
+        </Link>
         <Link to="/pos/handover" className="btn-secondary flex items-center justify-center gap-2 py-3">
           <Wallet className="w-4 h-4" /> تسليم الدرج
         </Link>
-        <Link to="/pos/statement" className="btn-secondary flex items-center justify-center gap-2 py-3">
+      </div>
+
+      <div className="mt-3">
+        <Link to="/pos/statement" className="btn-secondary w-full flex items-center justify-center gap-2 py-3">
           <ClipboardList className="w-4 h-4" /> كشف التسليم
         </Link>
       </div>
 
       <p className="text-xs text-slate-400 text-center mt-6">
-        البيع يتم من فاتورة البيع. هذه الصفحة لعرض رصيد الدرج فقط.
+        البيع والمرتجع يتمّان من صفحات الفواتير. هذه الصفحة لعرض رصيد الدرج فقط.
       </p>
     </div>
   );

@@ -29,6 +29,22 @@ const invoiceSchema = new mongoose.Schema(
     isReturn: { type: Boolean, default: false, index: true },
     returnType: { type: String, enum: ['purchase_return', 'sale_return', null], default: null },
 
+    // ربط المرتجع بالفاتورة الأصلية (لو الفاتورة دي مرتجع)
+    originalInvoice: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Invoice',
+      default: null,
+      index: true,
+    },
+
+    // ربط الفاتورة بجلسة POS المفتوحة (لو موجودة) — أساسي لحساب الدرج بدقة
+    posSession: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'PosSession',
+      default: null,
+      index: true,
+    },
+
     supplier: { type: mongoose.Schema.Types.ObjectId, ref: 'Supplier' },
     client: { type: mongoose.Schema.Types.ObjectId, ref: 'Client' },
     customerName: { type: String, default: '' },
@@ -56,6 +72,8 @@ const invoiceSchema = new mongoose.Schema(
 );
 
 invoiceSchema.index({ company: 1, serialNumber: 1 }, { unique: true });
+invoiceSchema.index({ company: 1, posSession: 1, type: 1, isReturn: 1 });
+invoiceSchema.index({ company: 1, originalInvoice: 1, isReturn: 1 });
 
 invoiceSchema.pre('validate', async function (next) {
   if (this.isNew && !this.serialNumber) {

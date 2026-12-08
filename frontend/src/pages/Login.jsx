@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
-import { Warehouse, Eye, EyeOff, Shield } from 'lucide-react';
+import { Eye, EyeOff, Shield, MessageCircle } from 'lucide-react';
 import toast from 'react-hot-toast';
 import api from '../api/axios';
 
@@ -17,10 +17,16 @@ const Login = () => {
   const { companyName } = useSettings();
   const navigate = useNavigate();
 
+  const WHATSAPP_NUMBER = '201553531373';
+  const whatsappUrl = `https://wa.me/${WHATSAPP_NUMBER}`;
+
   useEffect(() => {
     api
       .get('/auth/setup-status')
-      .then((res) => { setNeedsSetup(!!res.data.needsSetup); setBootstrapRequired(!!res.data.bootstrapRequired); })
+      .then((res) => {
+        setNeedsSetup(!!res.data.needsSetup);
+        setBootstrapRequired(!!res.data.bootstrapRequired);
+      })
       .catch(() => setNeedsSetup(false))
       .finally(() => setChecking(false));
   }, []);
@@ -62,49 +68,66 @@ const Login = () => {
 
   return (
     <div className="min-h-screen flex">
+      {/* ==================== الجانب الأيسر: اللوجو ==================== */}
       <div className="hidden lg:flex lg:w-1/2 bg-gradient-to-br from-primary-700 via-primary-800 to-slate-900 relative overflow-hidden">
         <div className="absolute inset-0 opacity-20">
           <div className="absolute top-20 right-20 w-72 h-72 rounded-full bg-primary-400 blur-3xl" />
           <div className="absolute bottom-32 left-16 w-96 h-96 rounded-full bg-blue-500 blur-3xl" />
         </div>
-        <div className="relative z-10 flex flex-col justify-center px-16 text-white">
-          <div className="w-16 h-16 rounded-2xl bg-white/10 backdrop-blur flex items-center justify-center mb-8">
-            <Warehouse className="w-9 h-9" />
+
+        <div className="relative z-10 flex flex-col items-center justify-center px-16 w-full">
+          {/* اللوجو */}
+          <div className="w-40 h-40 rounded-3xl bg-white/10 backdrop-blur flex items-center justify-center mb-8 p-4 shadow-2xl ring-1 ring-white/20">
+            <img
+              src="/logo.png"
+              alt={companyName || 'حل سريع'}
+              className="w-full h-full object-contain"
+            />
           </div>
-          <h1 className="text-4xl font-bold leading-tight mb-4">
-            {companyName || 'نظام إدارة المخازن'}
+
+          {/* اسم الشركة */}
+          <h1 className="text-4xl font-bold leading-tight mb-3 text-white text-center">
+            {companyName || 'حل سريع'}
           </h1>
-          <p className="text-primary-100 text-lg leading-relaxed max-w-md">
-            نظام متعدد الشركات — كل شركة ببياناتها المنفصلة تماماً.
+
+          {/* وصف بسيط */}
+          <p className="text-primary-100 text-lg text-center max-w-md">
+            نظام إدارة المخزون
           </p>
-          <div className="mt-12 flex gap-8">
-            <div>
-              <p className="text-3xl font-bold">∞</p>
-              <p className="text-sm text-primary-200">شركات غير محدودة</p>
-            </div>
-            <div>
-              <p className="text-3xl font-bold">عزل</p>
-              <p className="text-sm text-primary-200">بيانات منفصلة</p>
-            </div>
-            <div>
-              <p className="text-3xl font-bold">آمن</p>
-              <p className="text-sm text-primary-200">بدون تسجيل عام</p>
-            </div>
-          </div>
+
+          {/* أيقونة واتساب */}
+          <a
+            href={whatsappUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="mt-10 inline-flex items-center gap-3 px-6 py-3 rounded-full bg-green-500 hover:bg-green-600 text-white font-medium transition-all shadow-lg hover:shadow-xl hover:scale-105"
+            title="تواصل معنا على واتساب"
+          >
+            <MessageCircle className="w-5 h-5" />
+            <span dir="ltr">01553531373</span>
+          </a>
         </div>
       </div>
 
+      {/* ==================== الجانب الأيمن: الفورم ==================== */}
       <div className="flex-1 flex items-center justify-center p-6 sm:p-12">
         <div className="w-full max-w-md">
+          {/* اللوجو للموبايل */}
           <div className="lg:hidden flex items-center gap-3 mb-8">
-            <div className="w-11 h-11 rounded-xl bg-primary-600 flex items-center justify-center">
-              <Warehouse className="w-6 h-6 text-white" />
+            <div className="w-12 h-12 rounded-xl bg-white shadow-md p-1.5 flex items-center justify-center">
+              <img
+                src="/logo.png"
+                alt={companyName || 'حل سريع'}
+                className="w-full h-full object-contain"
+              />
             </div>
             <div>
               <h2 className="font-bold text-xl text-slate-900 dark:text-slate-100">
-                {companyName || 'نظام المخازن'}
+                {companyName || 'حل سريع'}
               </h2>
-              <p className="text-sm text-slate-500 dark:text-slate-400">إدارة المخزون</p>
+              <p className="text-sm text-slate-500 dark:text-slate-400">
+                إدارة المخزون
+              </p>
             </div>
           </div>
 
@@ -198,9 +221,24 @@ const Login = () => {
 
           {!needsSetup && (
             <p className="mt-6 text-center text-sm text-slate-400 dark:text-slate-500">
-              {bootstrapRequired ? 'يجب على مسؤول الخادم إنشاء حساب المشرف الأول من الطرفية قبل تسجيل الدخول.' : 'لا يمكن إنشاء حساب من هنا — تواصل مع مدير النظام'}
+              {bootstrapRequired
+                ? 'يجب على مسؤول الخادم إنشاء حساب المشرف الأول من الطرفية قبل تسجيل الدخول.'
+                : 'لا يمكن إنشاء حساب من هنا — تواصل مع مدير النظام'}
             </p>
           )}
+
+          {/* واتساب للموبايل */}
+          <div className="lg:hidden mt-8 flex justify-center">
+            <a
+              href={whatsappUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-green-500 hover:bg-green-600 text-white font-medium transition-all shadow-md"
+            >
+              <MessageCircle className="w-4 h-4" />
+              <span dir="ltr">01553531373</span>
+            </a>
+          </div>
         </div>
       </div>
     </div>

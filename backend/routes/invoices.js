@@ -1,11 +1,13 @@
 const express = require('express');
 const router = express.Router();
+const mongoose = require('mongoose');
 const { body, validationResult } = require('express-validator');
 const Invoice = require('../models/Invoice');
 const Product = require('../models/Product');
 const Client = require('../models/Client');
 const Supplier = require('../models/Supplier');
 const Transaction = require('../models/Transaction');
+const PosSession = require('../models/PosSession');
 const { protect, tenantFilter, getCompanyId, authorizePermission } = require('../middleware/auth');
 const StockMovement = require('../models/StockMovement');
 const optionalNumber = (value, fallback = 0) => value === undefined || value === null || value === '' ? fallback : Number(value);
@@ -28,6 +30,14 @@ async function logStockMove(req, product, type, quantity, reference, userId, not
   } catch (e) {
     console.error('Stock movement log error:', e.message);
     throw e;
+  }
+}
+
+async function getOpenPosSession(req) {
+  try {
+    return await PosSession.findOne({ status: 'open', ...tenantFilter(req) }).select('_id openedAt openingCash');
+  } catch {
+    return null;
   }
 }
 
@@ -89,7 +99,7 @@ router.get('/', async (req, res) => {
   }
 });
 
-// Stats for accounts page
+// Stats for accounts page (legacy)
 router.get('/stats', async (req, res) => {
   try {
     const purchases = await Invoice.aggregate([
@@ -106,7 +116,6 @@ router.get('/stats', async (req, res) => {
       },
     ]);
 
-    // All sales
     const sales = await Invoice.aggregate([
       { $match: tenantFilter(req) },
       { $match: { type: 'sale', isReturn: { $ne: true } } },
@@ -122,7 +131,6 @@ router.get('/stats', async (req, res) => {
       },
     ]);
 
-    // Cash / walk-in sales (no registered client)
     const cashSales = await Invoice.aggregate([
       { $match: tenantFilter(req) },
       { $match: { type: 'sale', isReturn: { $ne: true }, client: null } },
@@ -138,7 +146,6 @@ router.get('/stats', async (req, res) => {
       },
     ]);
 
-    // Credit / deferred sales (registered client)
     const creditSales = await Invoice.aggregate([
       { $match: tenantFilter(req) },
       { $match: { type: 'sale', isReturn: { $ne: true }, client: { $ne: null } } },
@@ -154,8 +161,6 @@ router.get('/stats', async (req, res) => {
       },
     ]);
 
-    // Gross profit approximation from sale items (revenue - cost of goods)
-    // Uses costPrice stored on items (falls back to 0 for old invoices)
     const profitAgg = await Invoice.aggregate([
       { $match: tenantFilter(req) },
       { $match: { type: 'sale', isReturn: { $ne: true } } },
@@ -169,7 +174,6 @@ router.get('/stats', async (req, res) => {
       },
     ]);
 
-    // Cash profit only
     const cashProfitAgg = await Invoice.aggregate([
       { $match: tenantFilter(req) },
       { $match: { type: 'sale', isReturn: { $ne: true }, client: null } },
@@ -183,7 +187,6 @@ router.get('/stats', async (req, res) => {
       },
     ]);
 
-    // Credit profit
     const creditProfitAgg = await Invoice.aggregate([
       { $match: tenantFilter(req) },
       { $match: { type: 'sale', isReturn: { $ne: true }, client: { $ne: null } } },
@@ -206,8 +209,6 @@ router.get('/stats', async (req, res) => {
       { $group: { _id: null, total: { $sum: '$currentBalance' } } },
     ]);
 
-    // Zero / low stock for dashboard indicators
-    const Product = require('../models/Product');
     const zeroStock = await Product.countDocuments({ ...tenantFilter(req), currentBalance: { $lte: 0 } });
     const lowStock = await Product.countDocuments({ ...tenantFilter(req), currentBalance: { $gt: 0, $lte: 5 } });
 
@@ -218,7 +219,6 @@ router.get('/stats', async (req, res) => {
     const cashProfitData = cashProfitAgg[0] || { revenue: 0, cogs: 0 };
     const creditProfitData = creditProfitAgg[0] || { revenue: 0, cogs: 0 };
 
-    // Gross profit = items revenue - cogs, then subtract total discounts (approx)
     const totalDiscount = salesData.discount || 0;
     const grossProfit = (profitData.revenue || 0) - (profitData.cogs || 0) - totalDiscount;
     const cashGrossProfit = (cashProfitData.revenue || 0) - (cashProfitData.cogs || 0) - (cashData.discount || 0);
@@ -250,13 +250,373 @@ router.get('/stats', async (req, res) => {
   }
 });
 
-// Get one
+// ============================================================
+//  GET /invoices/analytics?from=YYYY-MM-DD&to=YYYY-MM-DD
+//  ⚠️ قبل /:id
+// ============================================================
+router.get('/analytics', async (req, res) => {
+  try {
+    const companyFilter = tenantFilter(req);
+    const { from, to } = req.query;
+
+    const dateFilter = {};
+    if (from || to) {
+      dateFilter.createdAt = {};
+      if (from) {
+        const d = new Date(from);
+        if (isNaN(d.getTime())) return res.status(400).json({ message: 'تاريخ البداية غير صالح' });
+        d.setHours(0, 0, 0, 0);
+        dateFilter.createdAt.$gte = d;
+      }
+      if (to) {
+        const d = new Date(to);
+        if (isNaN(d.getTime())) return res.status(400).json({ message: 'تاريخ النهاية غير صالح' });
+        d.setHours(23, 59, 59, 999);
+        dateFilter.createdAt.$lte = d;
+      }
+    }
+
+    const baseMatch = { ...companyFilter, ...dateFilter };
+    const notReturn = { isReturn: { $ne: true } };
+
+    const invoiceAgg = async (type, extra = {}) => {
+      const agg = await Invoice.aggregate([
+        { $match: { ...baseMatch, type, ...notReturn, ...extra } },
+        {
+          $group: {
+            _id: null,
+            count: { $sum: 1 },
+            subtotal: { $sum: { $subtract: ['$total', { $ifNull: ['$discount', 0] }] } },
+            total: { $sum: '$total' },
+            paid: { $sum: '$paidAmount' },
+            remaining: { $sum: '$remainingAmount' },
+            discount: { $sum: { $ifNull: ['$discount', 0] } },
+          },
+        },
+      ]);
+      return agg[0] || { count: 0, subtotal: 0, total: 0, paid: 0, remaining: 0, discount: 0 };
+    };
+
+    const purchases = await invoiceAgg('purchase');
+    const sales = await invoiceAgg('sale');
+    const cashSales = await invoiceAgg('sale', { client: null });
+    const creditSales = await invoiceAgg('sale', { client: { $ne: null } });
+
+    const returnsAgg = async (type) => {
+      const agg = await Invoice.aggregate([
+        { $match: { ...baseMatch, type, isReturn: true } },
+        {
+          $group: {
+            _id: null,
+            count: { $sum: 1 },
+            total: { $sum: '$total' },
+            refundAmount: { $sum: { $ifNull: ['$refundAmount', 0] } },
+          },
+        },
+      ]);
+      return agg[0] || { count: 0, total: 0, refundAmount: 0 };
+    };
+    const purchaseReturns = await returnsAgg('purchase');
+    const saleReturns = await returnsAgg('sale');
+
+    const profitAgg = async (extra = {}) => {
+      const agg = await Invoice.aggregate([
+        { $match: { ...baseMatch, type: 'sale', ...notReturn, ...extra } },
+        { $unwind: '$items' },
+        {
+          $group: {
+            _id: null,
+            revenue: { $sum: '$items.total' },
+            cogs: { $sum: { $multiply: ['$items.quantity', { $ifNull: ['$items.costPrice', 0] }] } },
+          },
+        },
+      ]);
+      return agg[0] || { revenue: 0, cogs: 0 };
+    };
+    const profitAll = await profitAgg();
+    const profitCash = await profitAgg({ client: null });
+    const profitCredit = await profitAgg({ client: { $ne: null } });
+
+    const totalDiscount = sales.discount || 0;
+    const grossProfit = (profitAll.revenue || 0) - (profitAll.cogs || 0) - totalDiscount;
+    const cashGrossProfit = (profitCash.revenue || 0) - (profitCash.cogs || 0) - (cashSales.discount || 0);
+    const creditGrossProfit = (profitCredit.revenue || 0) - (profitCredit.cogs || 0) - (creditSales.discount || 0);
+
+    const dailyAgg = await Invoice.aggregate([
+      { $match: { ...baseMatch, ...notReturn } },
+      {
+        $group: {
+          _id: {
+            date: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
+            type: '$type',
+          },
+          total: { $sum: '$total' },
+          paid: { $sum: '$paidAmount' },
+          count: { $sum: 1 },
+        },
+      },
+      { $sort: { '_id.date': 1 } },
+    ]);
+
+    const dailyMap = {};
+    dailyAgg.forEach((r) => {
+      const d = r._id.date;
+      if (!dailyMap[d]) dailyMap[d] = { date: d, sales: { total: 0, paid: 0, count: 0 }, purchases: { total: 0, paid: 0, count: 0 } };
+      const t = r._id.type === 'sale' ? 'sales' : 'purchases';
+      dailyMap[d][t] = { total: r.total, paid: r.paid, count: r.count };
+    });
+    const daily = Object.values(dailyMap).sort((a, b) => a.date.localeCompare(b.date));
+
+    const stockAgg = await Product.aggregate([
+      { $match: companyFilter },
+      {
+        $group: {
+          _id: null,
+          totalProducts: { $sum: 1 },
+          totalQty: { $sum: '$currentBalance' },
+          openingQty: { $sum: '$openingBalance' },
+          purchaseValue: { $sum: { $multiply: ['$currentBalance', '$purchasePrice'] } },
+          sellingValue: { $sum: { $multiply: ['$currentBalance', '$sellingPrice'] } },
+          openingPurchaseValue: { $sum: { $multiply: ['$openingBalance', '$purchasePrice'] } },
+        },
+      },
+    ]);
+    const stock = stockAgg[0] || {
+      totalProducts: 0, totalQty: 0, openingQty: 0,
+      purchaseValue: 0, sellingValue: 0, openingPurchaseValue: 0,
+    };
+    const zeroStock = await Product.countDocuments({ ...companyFilter, currentBalance: { $lte: 0 } });
+    const lowStock = await Product.countDocuments({ ...companyFilter, currentBalance: { $gt: 0, $lte: 5 } });
+
+    const clientsDebtAgg = await Client.aggregate([
+      { $match: companyFilter },
+      { $group: { _id: null, total: { $sum: '$currentBalance' } } },
+    ]);
+    const suppliersDebtAgg = await Supplier.aggregate([
+      { $match: companyFilter },
+      { $group: { _id: null, total: { $sum: '$currentBalance' } } },
+    ]);
+
+    const openingStockValue = stock.openingPurchaseValue || 0;
+    const clientsOpeningAgg = await Client.aggregate([
+      { $match: companyFilter },
+      { $group: { _id: null, total: { $sum: { $ifNull: ['$openingBalance', 0] } } } },
+    ]);
+    const suppliersOpeningAgg = await Supplier.aggregate([
+      { $match: companyFilter },
+      { $group: { _id: null, total: { $sum: { $ifNull: ['$openingBalance', 0] } } } },
+    ]);
+
+    res.json({
+      period: { from: from || null, to: to || null },
+      summary: {
+        purchases: {
+          count: purchases.count,
+          subtotal: purchases.subtotal,
+          discount: purchases.discount,
+          total: purchases.total,
+          paid: purchases.paid,
+          remaining: purchases.remaining,
+        },
+        sales: {
+          count: sales.count,
+          subtotal: sales.subtotal,
+          discount: sales.discount,
+          total: sales.total,
+          paid: sales.paid,
+          remaining: sales.remaining,
+        },
+        cashSales: {
+          count: cashSales.count,
+          total: cashSales.total,
+          paid: cashSales.paid,
+          discount: cashSales.discount,
+          remaining: cashSales.remaining,
+        },
+        creditSales: {
+          count: creditSales.count,
+          total: creditSales.total,
+          paid: creditSales.paid,
+          discount: creditSales.discount,
+          remaining: creditSales.remaining,
+        },
+        purchaseReturns: {
+          count: purchaseReturns.count,
+          total: purchaseReturns.total,
+          refundAmount: purchaseReturns.refundAmount,
+        },
+        saleReturns: {
+          count: saleReturns.count,
+          total: saleReturns.total,
+          refundAmount: saleReturns.refundAmount,
+        },
+        netSales: (sales.total || 0) - (saleReturns.total || 0),
+        netPurchases: (purchases.total || 0) - (purchaseReturns.total || 0),
+      },
+      profit: {
+        gross: grossProfit,
+        cash: cashGrossProfit,
+        credit: creditGrossProfit,
+        cogs: profitAll.cogs || 0,
+        revenue: profitAll.revenue || 0,
+        cashRevenue: profitCash.revenue || 0,
+        creditRevenue: profitCredit.revenue || 0,
+        cashCogs: profitCash.cogs || 0,
+        creditCogs: profitCredit.cogs || 0,
+      },
+      stock: {
+        totalProducts: stock.totalProducts || 0,
+        totalQty: stock.totalQty || 0,
+        openingQty: stock.openingQty || 0,
+        purchaseValue: stock.purchaseValue || 0,
+        sellingValue: stock.sellingValue || 0,
+        potentialProfit: (stock.sellingValue || 0) - (stock.purchaseValue || 0),
+        zeroStock,
+        lowStock,
+      },
+      openings: {
+        stockValue: openingStockValue,
+        clientsBalance: clientsOpeningAgg[0]?.total || 0,
+        suppliersBalance: suppliersOpeningAgg[0]?.total || 0,
+      },
+      debts: {
+        clients: clientsDebtAgg[0]?.total || 0,
+        suppliers: suppliersDebtAgg[0]?.total || 0,
+      },
+      daily,
+    });
+  } catch (error) {
+    console.error('Analytics error:', error);
+    res.status(500).json({ message: error.message });
+  }
+});
+
+// ============================================================
+//  GET /invoices/sale/returnable
+//  فواتير البيع القابلة للإرجاع (فيها أصناف لسه فيها كمية متاحة)
+//  ⚠️ قبل /:id
+// ============================================================
+router.get('/sale/returnable', async (req, res) => {
+  try {
+    const companyFilter = tenantFilter(req);
+    const { from, to, q } = req.query;
+
+    const dateFilter = {};
+    if (from || to) {
+      dateFilter.createdAt = {};
+      if (from) {
+        const d = new Date(from);
+        if (isNaN(d.getTime())) return res.status(400).json({ message: 'تاريخ البداية غير صالح' });
+        d.setHours(0, 0, 0, 0);
+        dateFilter.createdAt.$gte = d;
+      }
+      if (to) {
+        const d = new Date(to);
+        if (isNaN(d.getTime())) return res.status(400).json({ message: 'تاريخ النهاية غير صالح' });
+        d.setHours(23, 59, 59, 999);
+        dateFilter.createdAt.$lte = d;
+      }
+    }
+
+    const invoices = await Invoice.find({
+      ...companyFilter,
+      ...dateFilter,
+      type: 'sale',
+      isReturn: { $ne: true },
+    })
+      .populate('client', 'name serialNumber phone')
+      .sort({ createdAt: -1 })
+      .limit(300)
+      .lean();
+
+    const invoiceIds = invoices.map((i) => i._id);
+    const returns = invoiceIds.length
+      ? await Invoice.find({
+          ...companyFilter,
+          type: 'sale',
+          isReturn: true,
+          originalInvoice: { $in: invoiceIds },
+        })
+          .select('originalInvoice items')
+          .lean()
+      : [];
+
+    const returnedMap = {};
+    for (const r of returns) {
+      if (!r.originalInvoice) continue;
+      for (const it of r.items || []) {
+        const key = `${r.originalInvoice}|${it.product}`;
+        returnedMap[key] = (returnedMap[key] || 0) + Number(it.quantity || 0);
+      }
+    }
+
+    const result = invoices.map((inv) => {
+      const returnableItems = (inv.items || [])
+        .map((it) => {
+          const key = `${inv._id}|${it.product}`;
+          const returnedQty = returnedMap[key] || 0;
+          const remainingQty = Number(it.quantity || 0) - returnedQty;
+          return { ...it, returnedQty, remainingQty };
+        })
+        .filter((it) => it.remainingQty > 1e-6);
+
+      return {
+        _id: inv._id,
+        serialNumber: inv.serialNumber,
+        createdAt: inv.createdAt,
+        client: inv.client || null,
+        customerName: inv.customerName || 'عميل نقدي',
+        subtotal: inv.subtotal,
+        discount: inv.discount,
+        total: inv.total,
+        paidAmount: inv.paidAmount,
+        remainingAmount: inv.remainingAmount,
+        paymentStatus: inv.paymentStatus,
+        posSession: inv.posSession,
+        items: returnableItems,
+        returnableCount: returnableItems.length,
+        hasReturnable: returnableItems.length > 0,
+      };
+    });
+
+    let filtered = result;
+    if (q && q.trim()) {
+      const term = q.trim().toLowerCase();
+      filtered = result.filter(
+        (inv) =>
+          inv.serialNumber?.toLowerCase().includes(term) ||
+          inv.customerName?.toLowerCase().includes(term) ||
+          inv.client?.name?.toLowerCase().includes(term) ||
+          inv.items.some(
+            (it) =>
+              it.productName?.toLowerCase().includes(term) ||
+              it.barcode?.toLowerCase().includes(term) ||
+              it.productSerial?.toLowerCase().includes(term)
+          )
+      );
+    }
+
+    res.json(filtered);
+  } catch (error) {
+    console.error('Returnable error:', error);
+    res.status(500).json({ message: error.message });
+  }
+});
+
+// ============================================================
+//  Get one invoice
+//  ⚠️ بعد analytics و stats و sale/returnable
+// ============================================================
 router.get('/:id', async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(404).json({ message: 'الفاتورة غير موجودة' });
+    }
     const invoice = await Invoice.findOne({ _id: req.params.id, ...tenantFilter(req) })
       .populate('supplier', 'name serialNumber phone')
       .populate('client', 'name serialNumber phone invoiceLimit currentBalance')
-      .populate('createdBy', 'username name');
+      .populate('createdBy', 'username name')
+      .populate('posSession', 'serialNumber status openedAt');
     if (!invoice) return res.status(404).json({ message: 'الفاتورة غير موجودة' });
     res.json(invoice);
   } catch (error) {
@@ -293,7 +653,6 @@ router.post('/purchase', transactional(async (req, res) => {
       const selectedUnit = productUnits.find((u) => u.name === requestedUnitName && Math.abs(Number(u.factor) - factor) < 1e-9);
       if (!selectedUnit) return res.status(400).json({ message: `الوحدة المحددة غير معرفة للصنف "${product.name}"` });
 
-      // التحويل لوحدة التعبئة الأساسية: 1 علبة = 4 شرائط، شراء شريط = 0.25 علبة.
       const baseQty = enteredQty / factor;
       const baseUnitPrice = price * factor;
       product.currentBalance = Number((Number(product.currentBalance || 0) + baseQty).toFixed(6));
@@ -324,7 +683,7 @@ router.post('/purchase', transactional(async (req, res) => {
     }
 
     const invoice = await Invoice.create({
-        company: getCompanyId(req),
+      company: getCompanyId(req),
       type: 'purchase',
       supplier: supplier._id,
       items: invoiceItems,
@@ -334,8 +693,6 @@ router.post('/purchase', transactional(async (req, res) => {
       createdBy: req.user._id,
     });
 
-    // دفتر الأستاذ يسجل إجمالي الفاتورة مديناً ثم يسجل المدفوع دائناً.
-    // رصيد المورد نفسه يزيد بالمتبقي فقط.
     const remaining = invoice.remainingAmount;
     if (remaining > 0) {
       supplier.currentBalance = (supplier.currentBalance || 0) + remaining;
@@ -355,7 +712,6 @@ router.post('/purchase', transactional(async (req, res) => {
       });
     }
 
-    // If paid something, record credit
     if (paid > 0) {
       await Transaction.create({
         company: getCompanyId(req),
@@ -368,16 +724,7 @@ router.post('/purchase', transactional(async (req, res) => {
         reference: invoice.serialNumber,
         createdBy: req.user._id,
       });
-      // paid already reduced remaining in invoice; supplier balance only got remaining added above
-      // Actually: we should think: purchase increases what we owe by TOTAL, payment decreases by PAID
-      // Better recalculate:
     }
-
-    // Fix supplier balance logic properly:
-    // Purchase total increases debt, paid decreases debt
-    // We already added remaining (= total - paid). That's correct.
-    // But we also created a credit transaction for paid for the statement visibility.
-    // Don't double-subtract from balance.
 
     const populated = await Invoice.findOne({ _id: invoice._id })
       .populate('supplier', 'name serialNumber phone')
@@ -401,6 +748,8 @@ router.post('/sale', transactional(async (req, res) => {
       client = await Client.findOne({ _id: clientId, ...tenantFilter(req) });
       if (!client) return res.status(404).json({ message: 'العميل غير موجود' });
     }
+
+    const openSession = await getOpenPosSession(req);
 
     const invoiceItems = [];
     const stockChanges = [];
@@ -456,7 +805,6 @@ router.post('/sale', transactional(async (req, res) => {
       return res.status(400).json({ message: 'قيمة الخصم أو المدفوع غير صحيحة، ولا يمكن أن يتجاوز المدفوع إجمالي الفاتورة' });
     }
 
-    // Pre-calc total for limit check
     const subtotal = invoiceItems.reduce((s, i) => s + i.total, 0);
     const total = Math.max(0, subtotal - disc);
     const remaining = Math.max(0, total - paid);
@@ -464,7 +812,6 @@ router.post('/sale', transactional(async (req, res) => {
     if (client && client.invoiceLimit > 0) {
       const newBalance = (client.currentBalance || 0) + remaining;
       if (newBalance > client.invoiceLimit) {
-        // rollback stock
         for (const item of items) {
           const product = await Product.findOne({ _id: item.productId, ...tenantFilter(req) });
           if (product) {
@@ -479,10 +826,11 @@ router.post('/sale', transactional(async (req, res) => {
     }
 
     const invoice = await Invoice.create({
-        company: getCompanyId(req),
+      company: getCompanyId(req),
       type: 'sale',
       client: client?._id,
       customerName: client ? client.name : (customerName || 'عميل نقدي'),
+      posSession: openSession?._id || null,
       items: invoiceItems,
       discount: disc,
       paidAmount: paid,
@@ -535,6 +883,9 @@ router.post('/sale', transactional(async (req, res) => {
 // Add payment to existing invoice
 router.post('/:id/payment', transactional(async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(404).json({ message: 'الفاتورة غير موجودة' });
+    }
     const { amount } = req.body;
     const pay = Number(amount);
     if (!pay || pay <= 0) return res.status(400).json({ message: 'مبلغ غير صالح' });
@@ -554,7 +905,7 @@ router.post('/:id/payment', transactional(async (req, res) => {
         client.currentBalance = Math.max(0, (client.currentBalance || 0) - actualPay);
         await client.save();
         await Transaction.create({
-        company: getCompanyId(req),
+          company: getCompanyId(req),
           partyType: 'client',
           partyId: client._id,
           partyModel: 'Client',
@@ -573,7 +924,7 @@ router.post('/:id/payment', transactional(async (req, res) => {
         supplier.currentBalance = Math.max(0, (supplier.currentBalance || 0) - actualPay);
         await supplier.save();
         await Transaction.create({
-        company: getCompanyId(req),
+          company: getCompanyId(req),
           partyType: 'supplier',
           partyId: supplier._id,
           partyModel: 'Supplier',
@@ -594,10 +945,9 @@ router.post('/:id/payment', transactional(async (req, res) => {
 
 // ========== Returns ==========
 
-
 async function logMovement({ companyId, product, type, quantity, reference, note, userId }) {
   await StockMovement.create({
-        company: companyId,
+    company: companyId,
     product: product._id,
     productName: product.name,
     productSerial: product.serialNumber,
@@ -610,7 +960,7 @@ async function logMovement({ companyId, product, type, quantity, reference, note
   });
 }
 
-// Purchase return - return goods to supplier (decrease stock)
+// Purchase return
 router.post('/purchase-return', transactional(async (req, res) => {
   try {
     const { supplierId, items, refundAmount, notes } = req.body;
@@ -646,8 +996,9 @@ router.post('/purchase-return', transactional(async (req, res) => {
     const refund = optionalNumber(refundAmount);
     const retTotal = invoiceItems.reduce((sum, item) => sum + item.total, 0);
     if (!Number.isFinite(refund) || refund < 0 || refund > retTotal) return res.status(400).json({ message: 'قيمة المبلغ المسترد يجب أن تكون بين صفر وإجمالي المرتجع' });
+
     const invoice = await Invoice.create({
-        company: getCompanyId(req),
+      company: getCompanyId(req),
       type: 'purchase',
       isReturn: true,
       returnType: 'purchase_return',
@@ -659,8 +1010,7 @@ router.post('/purchase-return', transactional(async (req, res) => {
       notes: 'مرتجع شراء | ' + (notes || ''),
       createdBy: req.user._id,
     });
-    // Mark totals as negative conceptually - store positive but note is return
-    // Adjust supplier: return credit reduces payable; cash refund settles part of that credit.
+
     supplier.currentBalance = (supplier.currentBalance || 0) - retTotal + refund;
     await supplier.save();
 
@@ -685,10 +1035,10 @@ router.post('/purchase-return', transactional(async (req, res) => {
   }
 }));
 
-// Sale return - customer returns goods (increase stock)
+// Sale return
 router.post('/sale-return', transactional(async (req, res) => {
   try {
-    const { clientId, customerName, items, refundAmount, notes } = req.body;
+    const { clientId, customerName, items, refundAmount, notes, originalInvoiceId } = req.body;
     if (!items?.length) return res.status(400).json({ message: 'أضف أصنافاً' });
 
     let client = null;
@@ -697,36 +1047,109 @@ router.post('/sale-return', transactional(async (req, res) => {
       if (!client) return res.status(404).json({ message: 'العميل غير موجود' });
     }
 
+    // التحقق من الفاتورة الأصلية (لو اتبعتت)
+    let originalInvoice = null;
+    if (originalInvoiceId) {
+      if (!mongoose.Types.ObjectId.isValid(originalInvoiceId)) {
+        return res.status(400).json({ message: 'رقم الفاتورة الأصلية غير صالح' });
+      }
+      originalInvoice = await Invoice.findOne({ _id: originalInvoiceId, ...tenantFilter(req) });
+      if (!originalInvoice) return res.status(404).json({ message: 'الفاتورة الأصلية غير موجودة' });
+      if (originalInvoice.type !== 'sale') return res.status(400).json({ message: 'الفاتورة الأصلية ليست فاتورة بيع' });
+      if (originalInvoice.isReturn) return res.status(400).json({ message: 'لا يمكن عمل مرتجع من فاتورة مرتجع' });
+    }
+
+    const openSession = await getOpenPosSession(req);
+
     const invoiceItems = [];
     for (const item of items) {
       const product = await Product.findOne({ _id: item.productId, ...tenantFilter(req) });
       if (!product) return res.status(404).json({ message: 'صنف غير موجود' });
       const qty = Number(item.quantity);
       const price = Number(item.unitPrice);
-      if (!Number.isFinite(qty) || qty <= 0 || !Number.isFinite(price) || price < 0) return res.status(400).json({ message: 'الكمية أو السعر غير صالح' });
+      if (!Number.isFinite(qty) || qty <= 0 || !Number.isFinite(price) || price < 0) {
+        return res.status(400).json({ message: 'الكمية أو السعر غير صالح' });
+      }
+
+      // لو فيه فاتورة أصلية، نتحقق من الكمية المتاحة للإرجاع
+      if (originalInvoice) {
+        const originalItem = originalInvoice.items.find(
+          (it) => String(it.product) === String(item.productId)
+        );
+        if (!originalItem) {
+          return res.status(400).json({ message: `الصنف "${product.name}" غير موجود في الفاتورة الأصلية` });
+        }
+
+        const prevReturns = await Invoice.find({
+          ...tenantFilter(req),
+          type: 'sale',
+          isReturn: true,
+          originalInvoice: originalInvoice._id,
+        })
+          .select('items')
+          .lean();
+
+        let previouslyReturned = 0;
+        for (const r of prevReturns) {
+          for (const it of r.items || []) {
+            if (String(it.product) === String(item.productId)) {
+              previouslyReturned += Number(it.quantity || 0);
+            }
+          }
+        }
+
+        const maxReturnable = Number(originalItem.quantity) - previouslyReturned;
+        if (qty > maxReturnable + 1e-6) {
+          return res.status(400).json({
+            message: `الكمية المرتجعة للصنف "${product.name}" تتجاوز المتاح (${maxReturnable.toFixed(2)})`,
+          });
+        }
+      }
+
       product.currentBalance = (product.currentBalance || 0) + qty;
       await product.save();
       await logMovement({
         companyId: getCompanyId(req), product, type: 'sale_return', quantity: qty,
-        reference: 'SR-pending', note: notes || '', userId: req.user._id,
+        reference: originalInvoice ? originalInvoice.serialNumber : 'SR-pending',
+        note: notes || '', userId: req.user._id,
       });
       invoiceItems.push({
         product: product._id, productName: product.name,
         productSerial: product.serialNumber, barcode: product.barcode || '',
         quantity: qty, unitPrice: price, total: qty * price,
+        enteredQuantity: Number(item.quantity) || qty,
+        unitName: item.unitName || '',
+        unitFactor: Number(item.unitFactor) || 1,
+        costPrice: Number(item.costPrice) || 0,
       });
     }
 
-    const refund = optionalNumber(refundAmount);
     const retTotal = invoiceItems.reduce((sum, item) => sum + item.total, 0);
-    if (!Number.isFinite(refund) || refund < 0 || refund > retTotal) return res.status(400).json({ message: 'قيمة المبلغ المسترد يجب أن تكون بين صفر وإجمالي المرتجع' });
+
+    let refund;
+    if (refundAmount === undefined || refundAmount === null || refundAmount === '') {
+      refund = retTotal;
+    } else {
+      refund = Number(refundAmount);
+    }
+
+    if (!client) {
+      refund = retTotal;
+    }
+
+    if (!Number.isFinite(refund) || refund < 0 || refund > retTotal) {
+      return res.status(400).json({ message: 'قيمة المبلغ المسترد يجب أن تكون بين صفر وإجمالي المرتجع' });
+    }
+
     const invoice = await Invoice.create({
-        company: getCompanyId(req),
+      company: getCompanyId(req),
       type: 'sale',
       isReturn: true,
       returnType: 'sale_return',
+      originalInvoice: originalInvoice ? originalInvoice._id : null,
       client: client?._id,
       customerName: client ? client.name : (customerName || 'مرتجع'),
+      posSession: openSession?._id || null,
       items: invoiceItems,
       paidAmount: 0,
       refundAmount: refund,
@@ -737,6 +1160,7 @@ router.post('/sale-return', transactional(async (req, res) => {
     if (client) {
       client.currentBalance = (client.currentBalance || 0) - retTotal + refund;
       await client.save();
+
       await Transaction.create({
         company: getCompanyId(req),
         partyType: 'client', partyId: client._id, partyModel: 'Client',

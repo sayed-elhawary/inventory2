@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import api from '../api/axios';
-import { Package, Plus, Search, Trash2, Image as ImageIcon } from 'lucide-react';
+import { Package, Plus, Search, Trash2, Image as ImageIcon, Layers } from 'lucide-react';
 import toast from 'react-hot-toast';
 
 const Products = () => {
@@ -12,7 +12,7 @@ const Products = () => {
   const fetchProducts = async () => {
     try {
       const { data } = await api.get('/products');
-      setProducts(data);
+      setProducts(Array.isArray(data) ? data : []);
     } catch {
       toast.error('فشل تحميل الأصناف');
     } finally {
@@ -30,29 +30,105 @@ const Products = () => {
       await api.delete(`/products/${id}`);
       toast.success('تم الحذف بنجاح');
       setProducts((prev) => prev.filter((p) => p._id !== id));
-    } catch {
-      toast.error('فشل الحذف');
+    } catch (err) {
+      toast.error(err?.response?.data?.message || 'فشل الحذف');
     }
   };
 
-  const filtered = products.filter(
-    (p) =>
-      p.name.toLowerCase().includes(search.toLowerCase()) ||
-      p.serialNumber.toLowerCase().includes(search.toLowerCase()) ||
-      (p.barcode && p.barcode.includes(search))
-  );
+  /* ---------- Helpers ---------- */
 
   const formatMoney = (n) =>
     new Intl.NumberFormat('ar-EG', {
       style: 'currency',
       currency: 'EGP',
       maximumFractionDigits: 0,
-    }).format(n || 0);
+    }).format(Number(n) || 0);
 
   const imgUrl = (filename) =>
     filename
       ? `${(import.meta.env.VITE_API_URL || '/api').replace(/\/api\/?$/, '')}/uploads/${filename}`
       : null;
+
+  // إيجاد الوحدة الأساسية
+  const getBaseUnit = (p) => {
+    const units = Array.isArray(p.units) ? p.units : [];
+    return units.find((u) => u.isBase) || units.find((u) => Number(u.factor) === 1) || units[0];
+  };
+
+  // ترتيب الوحدات تصاعدياً حسب factor
+  const sortedUnits = (p) =>
+    (Array.isArray(p.units) ? p.units : [])
+      .slice()
+      .sort((a, b) => Number(a.factor) - Number(b.factor));
+
+  // بناء نص العلاقة بين وحدة والأساسية، مع محاولة كشف العلاقة المشتقة
+  // مثال: "كرتونة = 10 علبة (2000 قطعة)"
+  const unitRelationText = (p, unit) => {
+    const base = getBaseUnit(p);
+    if (!base) return `${unit.name} × ${unit.factor}`;
+    const baseFactor = Number(base.factor) || 1;
+    const f = Number(unit.factor);
+    if (f === baseFactor) return `${unit.name} (أساسية)`;
+
+    // نشوف هل فيه وحدة أكبر من الأساسية وأصغر من الوحدة دي، ونقسم عليها
+    const intermediate = sortedUnits(p)
+      .filter((x) => Number(x.factor) > baseFactor && Number(x.factor) < f)
+      .sort((a, b) => Number(b.factor) - Number(a.factor))[0];
+
+    if (intermediate && f % Number(intermediate.factor) === 0) {
+      const count = f / Number(intermediate.factor);
+      return `${unit.name} = ${count} ${intermediate.name} (${f} ${base.name})`;
+    }
+    return `${unit.name} = ${f} ${base.name}`;
+  };
+
+  // ملخص الرصيد: يظهر الأساسي + ما يعادله بأكبر وحدة ممكنة
+  const balanceSummary = (p) => {
+    const base = getBaseUnit(p);
+    const baseName = base?.name || p.packagingType || '';
+    const total = Number(p.currentBalance) || 0;
+
+    // نلاقي أكبر وحدة factor بتقسم الرصيد بدون كسر (تقريب معقول)
+    const biggerUnits = sortedUnits(p)
+      .filter((u) => Number(u.factor) > 1 && Number(u.factor) <= total)
+      .sort((a, b) => Number(b.factor) - Number(a.factor));
+
+    if (!biggerUnits.length) {
+      return { primary: `${total} ${baseName}`, secondary: null };
+    }
+
+    const biggest = biggerUnits[0];
+    const f = Number(biggest.factor);
+    const count = Math.floor(total / f);
+    const remainder = total % f;
+
+    const secondary =
+      remainder > 0
+        ? `${count} ${biggest.name} + ${remainder} ${baseName}`
+        : `${count} ${biggest.name}`;
+
+    return { primary: `${total} ${baseName}`, secondary };
+  };
+
+  /* ---------- Search ---------- */
+
+  const filtered = useMemo(() => {
+    const s = (search || '').trim().toLowerCase();
+    if (!s) return products;
+    return products.filter((p) => {
+      const inName = (p.name || '').toLowerCase().includes(s);
+      const inSerial = (p.serialNumber || '').toLowerCase().includes(s);
+      const inBarcode = typeof p.barcode === 'string' && p.barcode.toLowerCase().includes(s);
+      const inUnits = (Array.isArray(p.units) ? p.units : []).some(
+        (u) =>
+          (u.name || '').toLowerCase().includes(s) ||
+          (typeof u.barcode === 'string' && u.barcode.toLowerCase().includes(s))
+      );
+      return inName || inSerial || inBarcode || inUnits;
+    });
+  }, [products, search]);
+
+  /* ---------- Render ---------- */
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
@@ -74,7 +150,7 @@ const Products = () => {
           type="text"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder="بحث بالاسم أو المسلسل أو الباركود..."
+          placeholder="بحث بالاسم أو المسلسل أو الباركود أو اسم وحدة..."
           className="input pr-10"
         />
       </div>
@@ -98,76 +174,111 @@ const Products = () => {
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-          {filtered.map((p) => (
-            <div key={p._id} className="card overflow-hidden hover:shadow-soft transition-shadow">
-              {/* Image */}
-              <div className="h-40 bg-slate-100 dark:bg-slate-700 relative">
-                {p.images?.[0] ? (
-                  <img
-                    src={imgUrl(p.images[0])}
-                    alt={p.name}
-                    className="w-full h-full object-cover"
-                  />
-                ) : (
-                  <div className="w-full h-full flex items-center justify-center">
-                    <ImageIcon className="w-12 h-12 text-slate-300 dark:text-slate-600" />
-                  </div>
-                )}
-                {p.images?.length > 1 && (
-                  <span className="absolute bottom-2 left-2 bg-black/60 text-white text-xs px-2 py-0.5 rounded-md">
-                    +{p.images.length - 1}
-                  </span>
-                )}
-              </div>
+          {filtered.map((p) => {
+            const base = getBaseUnit(p);
+            const baseName = base?.name || p.packagingType || '';
+            const extraUnits = sortedUnits(p).filter((u) => Number(u.factor) > 1);
+            const bal = balanceSummary(p);
 
-              <div className="p-4">
-                <div className="flex items-start justify-between gap-2 mb-2">
-                  <div>
-                    <p className="font-mono text-xs text-slate-400 mb-0.5">{p.serialNumber}</p>
-                    <h3 className="font-semibold text-slate-900 dark:text-slate-100 leading-snug">{p.name}</h3>
-                  </div>
-                  <button
-                    onClick={() => handleDelete(p._id, p.name)}
-                    className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/30 transition-colors"
-                    title="حذف"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
-
-                <div className="flex flex-wrap gap-2 mb-3">
-                  <span className="inline-flex px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 text-xs">
-                    {p.packagingType}
-                  </span>
-                  {p.barcode && (
-                    <span className="inline-flex px-2 py-0.5 rounded-md bg-primary-50 dark:bg-primary-900/30 text-primary-700 dark:text-primary-300 text-xs font-mono">
-                      {p.barcode}
+            return (
+              <div key={p._id} className="card overflow-hidden hover:shadow-soft transition-shadow">
+                {/* Image */}
+                <div className="h-40 bg-slate-100 dark:bg-slate-700 relative">
+                  {p.images?.[0] ? (
+                    <img src={imgUrl(p.images[0])} alt={p.name} className="w-full h-full object-cover" />
+                  ) : (
+                    <div className="w-full h-full flex items-center justify-center">
+                      <ImageIcon className="w-12 h-12 text-slate-300 dark:text-slate-600" />
+                    </div>
+                  )}
+                  {p.images?.length > 1 && (
+                    <span className="absolute bottom-2 left-2 bg-black/60 text-white text-xs px-2 py-0.5 rounded-md">
+                      +{p.images.length - 1}
                     </span>
                   )}
-                  {(p.units || []).filter((u) => Number(u.factor) > 1).map((u) => (
-                    <span key={u.name} className="inline-flex px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-900/20 text-emerald-700 dark:text-emerald-300 text-xs">
-                      1 {p.packagingType} = {u.factor} {u.name}
+                  {extraUnits.length > 0 && (
+                    <span className="absolute top-2 right-2 inline-flex items-center gap-1 bg-white/90 dark:bg-slate-800/90 text-slate-700 dark:text-slate-200 text-xs px-2 py-0.5 rounded-md shadow">
+                      <Layers className="w-3 h-3" />
+                      {extraUnits.length + 1} وحدات
                     </span>
-                  ))}
+                  )}
                 </div>
 
-                <div className="grid grid-cols-3 gap-2 text-center text-sm border-t border-slate-100 dark:border-slate-700 pt-3">
-                  <div>
-                    <p className="text-xs text-slate-400">الرصيد</p>
-                    <p className="font-semibold text-slate-800 dark:text-slate-100">{p.currentBalance} {p.packagingType || ''}</p>
+                <div className="p-4">
+                  <div className="flex items-start justify-between gap-2 mb-2">
+                    <div>
+                      <p className="font-mono text-xs text-slate-400 mb-0.5">{p.serialNumber}</p>
+                      <h3 className="font-semibold text-slate-900 dark:text-slate-100 leading-snug">{p.name}</h3>
+                    </div>
+                    <button
+                      onClick={() => handleDelete(p._id, p.name)}
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/30 transition-colors"
+                      title="حذف"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
                   </div>
-                  <div>
-                    <p className="text-xs text-slate-400">شراء</p>
-                    <p className="font-semibold text-slate-800 dark:text-slate-100">{formatMoney(p.purchasePrice)}</p>
+
+                  {/* الوحدة الأساسية + الباركود */}
+                  <div className="flex flex-wrap gap-2 mb-2">
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-primary-50 dark:bg-primary-900/30 text-primary-700 dark:text-primary-300 text-xs font-semibold">
+                      الوحدة الأساسية: {baseName}
+                    </span>
+                    {p.barcode && (
+                      <span className="inline-flex px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 text-xs font-mono">
+                        {p.barcode}
+                      </span>
+                    )}
                   </div>
-                  <div>
-                    <p className="text-xs text-slate-400">بيع</p>
-                    <p className="font-semibold text-emerald-600 dark:text-emerald-400">{formatMoney(p.sellingPrice)}</p>
+
+                  {/* الوحدات الإضافية */}
+                  {extraUnits.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 mb-3">
+                      {extraUnits.map((u) => (
+                        <span
+                          key={u.name}
+                          className="inline-flex px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-900/20 text-emerald-700 dark:text-emerald-300 text-xs"
+                          title={
+                            [
+                              u.barcode ? `باركود: ${u.barcode}` : null,
+                              u.sellingPrice != null ? `بيع: ${formatMoney(u.sellingPrice)}` : null,
+                            ]
+                              .filter(Boolean)
+                              .join(' • ') || undefined
+                          }
+                        >
+                          {unitRelationText(p, u)}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* الرصيد والأسعار */}
+                  <div className="grid grid-cols-3 gap-2 text-center text-sm border-t border-slate-100 dark:border-slate-700 pt-3">
+                    <div>
+                      <p className="text-xs text-slate-400">الرصيد</p>
+                      <p className="font-semibold text-slate-800 dark:text-slate-100">{bal.primary}</p>
+                      {bal.secondary && (
+                        <p className="text-[11px] text-slate-400 mt-0.5">≈ {bal.secondary}</p>
+                      )}
+                    </div>
+                    <div>
+                      <p className="text-xs text-slate-400">شراء ({baseName})</p>
+                      <p className="font-semibold text-slate-800 dark:text-slate-100">
+                        {formatMoney(base?.purchasePrice ?? p.purchasePrice)}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-xs text-slate-400">بيع ({baseName})</p>
+                      <p className="font-semibold text-emerald-600 dark:text-emerald-400">
+                        {formatMoney(base?.sellingPrice ?? p.sellingPrice)}
+                      </p>
+                    </div>
                   </div>
                 </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>

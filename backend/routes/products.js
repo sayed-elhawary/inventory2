@@ -23,6 +23,70 @@ const ensureTenant = (req, res) => {
   return true;
 };
 
+/**
+ * يبني مصفوفة الوحدات من body.units
+ * - يضمن وجود وحدة أساسية واحدة فقط (factor = 1)
+ * - يضمن إن كل factor > 0
+ * - يضمن إن الوحدة الأساسية = packagingType
+ * - بيرتب الوحدات تصاعدياً حسب factor
+ * - يتحقق من صحة العلاقات الهرمية (كل factor لازم يكون من مضاعفات factor الأصغر منه؟ اختياري)
+ */
+function buildUnits(rawUnits, packagingType) {
+  let units = [];
+
+  if (rawUnits) {
+    try {
+      const parsed = typeof rawUnits === 'string' ? JSON.parse(rawUnits) : rawUnits;
+      if (!Array.isArray(parsed)) throw new Error('not array');
+
+      units = parsed
+        .map((u) => ({
+          name: String(u.name || '').trim(),
+          factor: Number(u.factor),
+          barcode: u.barcode ? String(u.barcode).trim() : '',
+          sellingPrice: u.sellingPrice !== undefined && u.sellingPrice !== '' ? Number(u.sellingPrice) : null,
+          purchasePrice: u.purchasePrice !== undefined && u.purchasePrice !== '' ? Number(u.purchasePrice) : null,
+          isBase: false,
+        }))
+        .filter((u) => u.name && Number.isFinite(u.factor) && u.factor > 0);
+    } catch {
+      throw new Error('تعريف الوحدات غير صالح');
+    }
+  }
+
+  // ضمان وجود وحدة أساسية = packagingType بـ factor 1
+  let base = units.find((u) => String(u.name) === String(packagingType) && Number(u.factor) === 1);
+  if (!base) {
+    // لو فيه وحدة factor=1 بس باسم مختلف، نعمل rename
+    base = units.find((u) => Number(u.factor) === 1);
+    if (base) {
+      base.name = packagingType;
+    } else {
+      units.unshift({ name: packagingType, factor: 1, barcode: '', sellingPrice: null, purchasePrice: null, isBase: true });
+      base = units[0];
+    }
+  }
+
+  // نمسح أي وحدة أساسية تانية
+  units.forEach((u) => { u.isBase = false; });
+  base.factor = 1;
+  base.isBase = true;
+
+  // منع تكرار نفس اسم الوحدة
+  const seen = new Set();
+  units = units.filter((u) => {
+    const key = u.name;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+
+  // ترتيب تصاعدي حسب factor
+  units.sort((a, b) => a.factor - b.factor);
+
+  return units;
+}
+
 router.get('/', async (req, res) => {
   try {
     if (!ensureTenant(req, res)) return;
@@ -107,19 +171,14 @@ router.post(
       if (!ensureTenant(req, res)) return;
       const companyId = getCompanyId(req);
       const { name, packagingType, openingBalance, purchasePrice, sellingPrice, barcode } = req.body;
-      let units = [{ name: packagingType, factor: 1 }];
-      if (req.body.units) {
-        try {
-          const parsed = typeof req.body.units === 'string' ? JSON.parse(req.body.units) : req.body.units;
-          if (!Array.isArray(parsed)) return res.status(400).json({ message: 'تعريف الوحدات غير صالح' });
-          units = parsed;
-        } catch {
-          return res.status(400).json({ message: 'تعريف الوحدات غير صالح' });
-        }
+
+      let units;
+      try {
+        units = buildUnits(req.body.units, packagingType);
+      } catch (e) {
+        return res.status(400).json({ message: e.message });
       }
-      if (!units.some((u) => Number(u.factor) === 1 && String(u.name).trim() === packagingType)) {
-        units.unshift({ name: packagingType, factor: 1 });
-      }
+
       const images = req.files ? req.files.map((f) => f.filename) : [];
 
       const product = await Product.create({
@@ -127,6 +186,7 @@ router.post(
         name,
         packagingType,
         units,
+        baseUnit: packagingType,
         openingBalance: Number(openingBalance),
         purchasePrice: Number(purchasePrice),
         sellingPrice: Number(sellingPrice),
@@ -162,16 +222,22 @@ router.put('/:id', upload.array('images', 5), transactional(async (req, res) => 
       req.body;
 
     if (name) product.name = name;
-    if (packagingType) product.packagingType = packagingType;
-    if (req.body.units) {
+
+    // لو اتغير packagingType لازم نعيد بناء الوحدات
+    let newPackaging = packagingType || product.packagingType;
+    if (packagingType && packagingType !== product.packagingType) {
+      product.packagingType = packagingType;
+    }
+
+    if (req.body.units !== undefined) {
       try {
-        const parsed = typeof req.body.units === 'string' ? JSON.parse(req.body.units) : req.body.units;
-        if (!Array.isArray(parsed)) return res.status(400).json({ message: 'تعريف الوحدات غير صالح' });
-        product.units = parsed;
-      } catch {
-        return res.status(400).json({ message: 'تعريف الوحدات غير صالح' });
+        product.units = buildUnits(req.body.units, newPackaging);
+        product.baseUnit = newPackaging;
+      } catch (e) {
+        return res.status(400).json({ message: e.message });
       }
     }
+
     if (openingBalance !== undefined && Number(openingBalance) !== Number(product.openingBalance)) {
       return res.status(400).json({ message: 'لا يمكن تعديل الرصيد الافتتاحي بعد إنشاء الصنف. استخدم حركة تسوية مخزون موثقة.' });
     }

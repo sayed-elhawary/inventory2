@@ -6,14 +6,14 @@ const SettingsContext = createContext(null);
 const API_BASE = (import.meta.env.VITE_API_URL || '/api').replace(/\/api\/?$/, '');
 
 export const SettingsProvider = ({ children }) => {
-  const [companyName, setCompanyName] = useState('مخزني');
+  const [companyName, setCompanyName] = useState('حل سريع');
   const [logo, setLogo] = useState(null);
   const [loading, setLoading] = useState(true);
 
   const refresh = async () => {
     try {
       const { data } = await api.get('/settings');
-      setCompanyName(data.companyName || 'مخزني');
+      setCompanyName(data.companyName || 'حل سريع');
       setLogo(data.logo ? API_BASE + data.logo : null);
     } catch {
       // keep defaults
